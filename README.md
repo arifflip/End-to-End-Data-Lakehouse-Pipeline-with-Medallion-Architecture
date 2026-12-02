@@ -27,6 +27,9 @@ The project follows the **Medallion Architecture**, organizing data into three l
 
 The ELT pipeline consists of three dependent tasks orchestrated using Databricks Lakeflow Jobs.
 
+<img width="1920" height="1080" alt="e2e_dwh_ _data_summary" src="https://github.com/user-attachments/assets/6b0d7e08-101d-4456-a439-5b723ecea864" />
+
+
 ```mermaid
 flowchart LR
     A["Raw Files"] --> B["Volume"]
