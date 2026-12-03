@@ -29,22 +29,6 @@ The ELT pipeline consists of three dependent tasks orchestrated using Databricks
 
 <img width="1920" height="1080" alt="e2e_dwh_ _data_summary" src="https://github.com/user-attachments/assets/6b0d7e08-101d-4456-a439-5b723ecea864" />
 
-
-```mermaid
-flowchart LR
-    A["Raw Files"] --> B["Volume"]
-    B --> C["Bronze Layer"]
-    C --> D["Silver Layer"]
-    D --> E["Gold Layer"]
-    E --> F["Star Schema"]
-    
-    subgraph ELT Pipeline
-      C
-      D
-      E
-    end
-```
-
 ### 1. Bronze Layer — Data Ingestion
 
 - Created a Databricks Volume to store incoming raw files.
