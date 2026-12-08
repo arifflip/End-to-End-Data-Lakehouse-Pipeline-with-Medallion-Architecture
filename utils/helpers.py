@@ -10,7 +10,7 @@ load_dotenv()
 ##  Ingestion
 ### ------------------------------------------------------
 
-def print_recent_log(table_name) :
+def print_recent_log(spark,table_name) :
     df_history=spark.sql(f"DESCRIBE HISTORY {table_name} LIMIT 1")
     df_history.selectExpr(
         "version",
@@ -41,7 +41,7 @@ def push_data_from_volume_to_bronze(spark,table_name,volume_path) :
     """)
 
     # check log
-    print_recent_log(table_name)
+    print_recent_log(spark,table_name)
 
 ### ------------------------------------------------------
 ##  Transformation
@@ -104,22 +104,30 @@ def rename_column(df) :
 def transform(df) :
 
     #applying transformation function
-    clean_table=df\
+    transformed_df=df\
         .transform(drop_duplicate, "id_lokasi")\
-        .withColumn('clean_rating',F.round(extract_number('rating_lokasi').cast('float'),2))\
-        .withColumn('clean_review',extract_number('review_lokasi'))\
-        .withColumn('clean_review',replace_value('clean_review',',','').cast('int'))\
+        .withColumn('rating_lokasi',F.round(extract_number('rating_lokasi').cast('float'),2))\
+        .withColumn('review_lokasi',extract_number('review_lokasi'))\
+        .withColumn('review_lokasi',replace_value('review_lokasi',',','').cast('int'))\
         .transform(standarize_phone_number, "nohp_lokasi")\
         .withColumn("nama_lokasi", F.initcap(F.col("nama_lokasi")))\
         .withColumn("wkt_scraping",  F.try_to_timestamp(F.col("wkt_scraping"), F.lit("dd/MM/yyyy HH:mm")))\
         .withColumn("cleaned_at", F.from_utc_timestamp(F.current_timestamp(), "Asia/Jakarta"))
+        
+    #drop column
+    transformed_df=transformed_df.drop(F.col("rating"),F.col("reviews"))
+    print("schema tranformed_df :")
+    transformed_df.printSchema()
 
     #renaming columns
-    clean_table=rename_column(clean_table)
+    clean_table=rename_column(transformed_df)
+    print("schema clean_table :")
+    clean_table.printSchema()
+    clean_table.show(10)
 
     return clean_table
 
-def write_to_silver(df,table_name) :
+def write_to_silver(spark,silver_data,table_name) :
     
     #create schema for silver table
     silver_schema = StructType([
@@ -141,19 +149,21 @@ def write_to_silver(df,table_name) :
     StructField("rating", FloatType(), False),
     StructField("reviews", IntegerType(), False),
     StructField("scraped_at", StringType(), False),
-    StructField("cleaned_at", StringType(), False),
-    ])
+    StructField("cleaned_at", StringType(), False)])
 
     #create empty table inside silver layer
-    df_schema=spark.createDataFrame(data=[], schema=silver_schema)
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {table_name}
-              AS
-              SELECT * FROM {df_schema}")
+    df_schema = spark.createDataFrame([], silver_schema)
+
+    df_schema.write \
+        .format("delta") \
+        .mode("ignore") \
+        .saveAsTable(f"{table_name}")
 
     #upsert to silver table
+    silver_data.createOrReplaceTempView("silver_source")
     spark.sql(f"""
-            MERGE INTO table_name AS T
-            USING df AS S
+            MERGE INTO {table_name} AS T
+            USING silver_source AS S
             ON T.location_id = S.location_id
             WHEN MATCHED THEN
                 UPDATE SET *
@@ -162,7 +172,7 @@ def write_to_silver(df,table_name) :
             """)
     
     # check log
-    print_recent_log(table_name)
+    print_recent_log(spark,table_name)
 
 ### ------------------------------------------------------
 ##  LOAD TO GOLD LAYER
@@ -170,8 +180,8 @@ def write_to_silver(df,table_name) :
 
 # Create gold star schema table
 
-def create_star_schema() :
-
+def create_star_schema(spark,GOLD_DIM_REG_TABLE,GOLD_DIM_LOCATION_TABLE,GOLD_FACT_TABLE) :
+    
     # region Dimension
     spark.sql(
     f"""CREATE TABLE IF NOT EXISTS {GOLD_DIM_REG_TABLE} (
@@ -209,16 +219,19 @@ def create_star_schema() :
         reviews INT,
         scraped_at TIMESTAMP,
         cleaned_at TIMESTAMP,
-        CONSTRAINT fk_fact_location FOREIGN KEY (location_id) REFERENCES gold.dim_location(location_id),
-        CONSTRAINT fk_fact_region FOREIGN KEY (postal_code) REFERENCES gold.dim_region(postal_code))""")
+        CONSTRAINT fk_fact_location FOREIGN KEY (location_id) REFERENCES {GOLD_DIM_LOCATION_TABLE}(location_id),
+        CONSTRAINT fk_fact_region FOREIGN KEY (postal_code) REFERENCES {GOLD_DIM_REG_TABLE}(postal_code))""")
     
-    print_recent_log(GOLD_DIM_LOCATION_TABLE)
-    print_recent_log(GOLD_DIM_REG_TABLE)
-    print_recent_log(GOLD_FACT_TABLE)
+    #print_recent_log(spark,GOLD_DIM_LOCATION_TABLE)
+    #print_recent_log(spark,GOLD_DIM_REG_TABLE)
+    ##print_recent_log(spark,GOLD_FACT_TABLE)
 
-def write_to_gold_dim_region(table_source,table_target) :
+def write_to_gold_dim_region(spark,table_source,table_target) :
+
+    table_source.createOrReplaceTempView("table_source")
+
     spark.sql(f"""
-    MERGE INTO {table_name} AS t
+    MERGE INTO {table_target} AS t
     USING (
         SELECT 
             COALESCE(NULLIF(TRIM(postal_code), ''), 'UNKNOWN') AS postal_code,
@@ -226,7 +239,7 @@ def write_to_gold_dim_region(table_source,table_target) :
             city_regency,
             district,
             subdistrict_village
-        FROM {table_target}
+        FROM table_source
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY COALESCE(NULLIF(TRIM(postal_code), ''), 'UNKNOWN') 
             ORDER BY cleaned_at DESC
@@ -240,10 +253,13 @@ def write_to_gold_dim_region(table_source,table_target) :
     """)
 
     # check log
-    print_recent_log(table_target)
+    print_recent_log(spark,table_target)
 
 
-def write_to_gold_dim_location(table_source,table_target) :
+def write_to_gold_dim_location(spark,table_source,table_target) :
+
+    table_source.createOrReplaceTempView("table_source")
+
     spark.sql(f"""
     MERGE INTO {table_target} AS t
     USING (
@@ -259,7 +275,7 @@ def write_to_gold_dim_location(table_source,table_target) :
             phone_number,
             operating_hours,
             CURRENT_TIMESTAMP() AS updated_at
-        FROM {table_source}
+        FROM table_source
         WHERE location_id IS NOT NULL
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY location_id 
@@ -274,11 +290,13 @@ def write_to_gold_dim_location(table_source,table_target) :
               """)
     
     # check log
-    print_recent_log(table_target)
+    print_recent_log(spark,table_target)
 
-def write_to_gold_fact(table_source,table_target) :
-    spark.sql(
-    f"""
+def write_to_gold_fact(spark,table_source,table_target) :
+    
+    table_source.createOrReplaceTempView("table_source")
+
+    spark.sql(f"""
     MERGE INTO {table_target} AS t
     USING (
         SELECT 
@@ -288,7 +306,7 @@ def write_to_gold_fact(table_source,table_target) :
             reviews,
             scraped_at,
             cleaned_at
-        FROM {table_source}
+        FROM table_source
         WHERE location_id IS NOT NULL 
         AND scraped_at IS NOT NULL
         QUALIFY ROW_NUMBER() OVER (
@@ -301,8 +319,7 @@ def write_to_gold_fact(table_source,table_target) :
     WHEN MATCHED THEN 
         UPDATE SET *
     WHEN NOT MATCHED THEN 
-        INSERT *;
-    """)
+        INSERT *  """)
 
     # check log
-    print_recent_log(table_target)
+    print_recent_log(spark,table_target)
