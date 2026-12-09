@@ -323,3 +323,91 @@ def write_to_gold_fact(spark,table_source,table_target) :
 
     # check log
     print_recent_log(spark,table_target)
+
+### ------------------------------------------------------
+##  WRITE TO BIGQUERY
+### ------------------------------------------------------
+
+def write_to_bigquery(bigquery,service_account,BIGQUERY_CREDENTIAL,sparkdf,target_table) :
+    
+    credentials = service_account.Credentials.from_service_account_file(BIGQUERY_CREDENTIAL)
+
+    client = bigquery.Client(
+        credentials=credentials,
+        project=credentials.project_id
+    )
+
+    pdf=sparkdf.toPandas()
+
+    job_config = bigquery.LoadJobConfig(write_disposition="WRITE_TRUNCATE")
+
+    job = client.load_table_from_dataframe(
+        pdf,
+        target_table,
+        job_config=job_config
+    )
+
+    job.result()
+    print("Upload completed!")
+    print(f"Rows uploaded: {job.output_rows}")
+
+def create_semantic_data(spark,GOLD_FACT_TABLE,GOLD_DIM_LOCATION_TABLE,GOLD_DIM_REG_TABLE) :
+    
+    #create dataset
+    df_bigquery=spark.sql(f"""
+    SELECT
+        province,
+        city_regency,
+        district,
+        location_tags,
+        count(distinct fact.location_id) as total_location,
+        SUM(CASE
+                WHEN dim_loc.phone_number IS NOT NULL
+                    THEN 1
+                ELSE 0
+            END)  as total_locations_with_phone,
+        SUM(CASE
+                WHEN dim_loc.website IS NOT NULL
+                    THEN 1
+                ELSE 0
+        END)  as total_locations_with_website,
+            SUM(CASE
+                WHEN dim_loc.latitude IS NOT NULL AND dim_loc.latitude is not NULL
+                    THEN 1
+                ELSE 0
+            END)  as total_locations_with_coordinate,
+        SUM(CASE
+                WHEN fact.rating > 4.5 AND fact.reviews > 100 
+                    THEN 1
+                ELSE 0
+            END)  as tier_established,
+        SUM(CASE
+                WHEN fact.rating > 4 AND fact.reviews BETWEEN 20 AND 99 
+                    THEN 1
+                ELSE 0
+            END)  as tier_growing,
+        SUM(CASE
+                WHEN fact.reviews < 20 
+                    THEN 1
+                ELSE 0
+            END)  as tier_needs_boost,
+        date_format(MAX(fact.scraped_at), 'dd/MM/yyyy HH:mm') as last_scraped_at,
+        date_format(current_timestamp() + INTERVAL 7 HOURS, 'dd/MM/yyyy HH:mm')  as ingested_to_bigqueary_at
+    FROM
+        {GOLD_FACT_TABLE} as fact
+    JOIN
+        {GOLD_DIM_LOCATION_TABLE} as dim_loc
+    ON
+        fact.location_id = dim_loc.location_id
+    JOIN
+        {GOLD_DIM_REG_TABLE} as dim_reg
+    ON
+        fact.postal_code = dim_reg.postal_code
+    GROUP BY
+        1,2,3,4
+        """)
+    
+    return df_bigquery
+
+
+
